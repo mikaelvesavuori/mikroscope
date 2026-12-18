@@ -1,9 +1,9 @@
-import { statfsSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { json, readJsonBody, setCorsHeaders } from "../../infrastructure/frameworks/http.js";
 import type { LogAggregateGroupBy, LogQueryOptions } from "../../interfaces/index.js";
 import type { RequestContext } from "../../server.js";
+import { tryFreeBytesOf } from "../../shared/disk.js";
 import { parseAlertPolicyUpdate } from "../../usecases/alerting.js";
 import { isApiAuthorized, resolveIngestProducerId } from "../../usecases/auth.js";
 import {
@@ -23,21 +23,6 @@ function toNumber(value: string | null, fallback: number, max?: number): number 
     return Math.min(max, parsed);
   }
   return parsed;
-}
-
-function asNumber(value: number | bigint): number {
-  return typeof value === "bigint" ? Number(value) : value;
-}
-
-function assertMinimumFreeSpace(path: string, minFreeBytes: number, label: string): number {
-  const stat = statfsSync(path);
-  const freeBytes = asNumber(stat.bavail) * asNumber(stat.bsize);
-  if (freeBytes < minFreeBytes) {
-    throw new Error(
-      `Path preflight failed for ${label} (${path}): insufficient free space (${freeBytes} < ${minFreeBytes})`,
-    );
-  }
-  return freeBytes;
 }
 
 function parseQueryOptions(requestUrl: URL): LogQueryOptions {
@@ -188,16 +173,8 @@ export async function handleRequest(
 
   if (requestUrl.pathname === "/health") {
     const dbStats = context.db.getStats();
-    const dbDirectoryFreeBytes = assertMinimumFreeSpace(
-      context.preflight.dbDirectory,
-      1,
-      "dbDirectory",
-    );
-    const logsDirectoryFreeBytes = assertMinimumFreeSpace(
-      context.preflight.logsDirectory,
-      1,
-      "logsDirectory",
-    );
+    const dbDirectoryFreeBytes = tryFreeBytesOf(context.preflight.dbDirectory);
+    const logsDirectoryFreeBytes = tryFreeBytesOf(context.preflight.logsDirectory);
     const alertState = context.alerts.getState();
     return json(
       req,
@@ -474,9 +451,12 @@ export async function handleRequest(
   }
 
   if (requestUrl.pathname === "/api/reindex" && req.method === "POST") {
-    context.indexer.resetIncrementalState();
-    const reset = context.db.reset();
-    const report = await context.indexer.indexDirectory(context.logsPath);
+    const { report, reset } = await context.db.runInTransaction(async () => {
+      context.indexer.resetIncrementalState();
+      const reset = context.db.reset();
+      const report = await context.indexer.indexDirectory(context.logsPath);
+      return { report, reset };
+    });
     return json(req, res, 200, { report, reset }, context.corsAllowOrigins);
   }
 

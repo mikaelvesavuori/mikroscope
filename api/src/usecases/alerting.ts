@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 import type { LogQueryService } from "../application/services/LogQueryService.js";
+import { parsePositiveNumber } from "../shared/number.js";
 
 type AlertingOptions = {
   alertWebhookUrl?: string;
@@ -99,12 +100,6 @@ const ALERT_POLICY_FIELDS: ReadonlySet<string> = new Set([
   "webhookBackoffMs",
 ]);
 
-function parsePositiveNumber(value: unknown, fallback: number): number {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
-  return parsed;
-}
-
 function parseOptionalBoolean(value: unknown): boolean | undefined {
   if (typeof value === "boolean") return value;
   if (typeof value !== "string") return undefined;
@@ -113,6 +108,24 @@ function parseOptionalBoolean(value: unknown): boolean | undefined {
   if (normalized === "true" || normalized === "1" || normalized === "yes") return true;
   if (normalized === "false" || normalized === "0" || normalized === "no") return false;
   return undefined;
+}
+
+const MAX_WEBHOOK_URL_LENGTH = 2_048;
+
+function assertHttpWebhookUrl(url: string, label: string): string {
+  if (url.length > MAX_WEBHOOK_URL_LENGTH) {
+    throw new Error(`${label} is too long (max ${MAX_WEBHOOK_URL_LENGTH} characters).`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`${label} must be a valid URL.`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`${label} must use http:// or https://.`);
+  }
+  return url;
 }
 
 function normalizeWebhookUrl(value: unknown): string | undefined {
@@ -223,7 +236,10 @@ async function sendAlertWebhook(url: string, payload: unknown, policy: AlertPoli
 
 export function createAlertPolicy(options: AlertingOptions): AlertPolicy {
   const rawWebhookUrl = options.alertWebhookUrl ?? process.env.MIKROSCOPE_ALERT_WEBHOOK_URL;
-  const webhookUrl = normalizeWebhookUrl(rawWebhookUrl);
+  const normalizedWebhookUrl = normalizeWebhookUrl(rawWebhookUrl);
+  const webhookUrl = normalizedWebhookUrl
+    ? assertHttpWebhookUrl(normalizedWebhookUrl, "alertWebhookUrl")
+    : undefined;
 
   return {
     enabled: Boolean(webhookUrl),
@@ -394,6 +410,9 @@ export function applyAlertPolicyUpdate(
 
   if (Object.hasOwn(update, "webhookUrl")) {
     next.webhookUrl = normalizeWebhookUrl(update.webhookUrl);
+    if (next.webhookUrl) {
+      assertHttpWebhookUrl(next.webhookUrl, "webhookUrl");
+    }
     if (!Object.hasOwn(update, "enabled")) {
       next.enabled = Boolean(next.webhookUrl);
     }
@@ -550,6 +569,7 @@ export class AlertingManager {
     if (!targetUrl) {
       throw new Error("Alert webhook URL is not configured.");
     }
+    assertHttpWebhookUrl(targetUrl, "webhookUrl");
 
     const sentAt = new Date().toISOString();
     await sendAlertWebhook(

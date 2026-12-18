@@ -434,4 +434,55 @@ describe("MikroScope indexing and querying", () => {
       db.close();
     }
   });
+
+  it("reindexes an on-disk-replaced file in incremental mode even when larger than the previous offset", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "mikroscope-replace-rotation-"));
+    cleanupPaths.push(tempRoot);
+
+    const logsDir = join(tempRoot, "logs");
+    await mkdir(logsDir, { recursive: true });
+    const logFile = join(logsDir, "rotated.ndjson");
+
+    const initialLines = Array.from({ length: 10 }, (_, index) =>
+      createLogLine({
+        timestamp: `2026-03-01T00:00:${String(index).padStart(2, "0")}.000Z`,
+        level: "INFO",
+        event: "rotate.original",
+        message: `original-${index}`,
+      }),
+    );
+    await writeFile(logFile, `${initialLines.join("\n")}\n`, "utf8");
+
+    const db = new LogDatabase(join(tempRoot, "mikroscope.db"));
+    const indexer = new LogIndexer(db);
+    const queryService = new LogQueryService(db);
+
+    try {
+      const firstRun = await indexer.indexDirectoryIncremental(logsDir);
+      expect(firstRun.recordsInserted).toBe(10);
+
+      // Replace the file on disk (delete + recreate) with fewer, longer lines.
+      // The replacement is larger than the previously tracked byte offset, so
+      // offset-based resume alone would read garbage from mid-file.
+      const replacementLines = Array.from({ length: 4 }, (_, index) =>
+        createLogLine({
+          timestamp: `2026-03-02T00:00:0${index}.000Z`,
+          level: "ERROR",
+          event: "rotate.replaced",
+          message: `replaced-${index}-${"x".repeat(400)}`,
+        }),
+      );
+      await rm(logFile);
+      await writeFile(logFile, `${replacementLines.join("\n")}\n`, "utf8");
+
+      const secondRun = await indexer.indexDirectoryIncremental(logsDir);
+      expect(secondRun.parseErrors).toBe(0);
+
+      const entries = queryService.queryLogsPage({ limit: 100 }).entries;
+      expect(entries.length).toBe(4);
+      expect(entries.every((entry) => entry.event === "rotate.replaced")).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
 });

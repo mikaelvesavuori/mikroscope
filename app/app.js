@@ -1883,13 +1883,13 @@
       const row = document.createElement("tr");
       row.className = "row-main";
       row.innerHTML = `
-        <td><button class="expand-button" data-toggle-id="${id}" aria-label="Toggle log details">${isExpanded ? "−" : "+"}</button></td>
-        <td><code>${safeText(entry.timestamp)}</code></td>
-        <td><span class="level-badge ${levelClass(entry.level)}">${safeText(entry.level)}</span></td>
-        <td><code>${safeText(entry.event)}</code></td>
-        <td>${correlation.value ? `<button class="correlation-link" data-correlation-field="${correlation.field}" data-correlation-value="${correlation.value}">${correlation.value}</button>` : '<span class="panel-note">-</span>'}</td>
-        <td><code>${safeText(getByPath(entry, "data.component"))}</code></td>
-        <td>${safeText(entry.message)}</td>
+        <td><button class="expand-button" data-toggle-id="${escapeHtml(id)}" aria-label="Toggle log details">${isExpanded ? "−" : "+"}</button></td>
+        <td><code>${escapeHtml(entry.timestamp)}</code></td>
+        <td><span class="level-badge ${levelClass(entry.level)}">${escapeHtml(entry.level)}</span></td>
+        <td><code>${escapeHtml(entry.event)}</code></td>
+        <td>${correlation.value ? `<button class="correlation-link" data-correlation-field="${escapeHtml(correlation.field)}" data-correlation-value="${escapeHtml(correlation.value)}">${escapeHtml(correlation.value)}</button>` : '<span class="panel-note">-</span>'}</td>
+        <td><code>${escapeHtml(getByPath(entry, "data.component"))}</code></td>
+        <td>${escapeHtml(entry.message)}</td>
       `;
       tbody.appendChild(row);
 
@@ -1899,25 +1899,25 @@
         detail.className = "row-details";
         detail.innerHTML = `
           <td colspan="7">
-            <div class="log-detail" data-detail-id="${id}">
+            <div class="log-detail" data-detail-id="${escapeHtml(id)}">
               <div class="log-detail-toolbar">
                 <div class="log-detail-tabs">
-                  <button class="log-detail-tab is-active" type="button" data-detail-id="${id}" data-detail-view="pretty">Pretty View</button>
-                  <button class="log-detail-tab" type="button" data-detail-id="${id}" data-detail-view="raw">Raw JSON</button>
+                  <button class="log-detail-tab is-active" type="button" data-detail-id="${escapeHtml(id)}" data-detail-view="pretty">Pretty View</button>
+                  <button class="log-detail-tab" type="button" data-detail-id="${escapeHtml(id)}" data-detail-view="raw">Raw JSON</button>
                 </div>
                 <div class="log-detail-actions">
-                  <button class="button button-sm copy-json-button" type="button" data-copy-json-id="${id}">Copy JSON</button>
+                  <button class="button button-sm copy-json-button" type="button" data-copy-json-id="${escapeHtml(id)}">Copy JSON</button>
                   ${
                     correlation.value
-                      ? `<button class="button button-sm copy-json-button" type="button" data-copy-chain-id="${id}">Copy Chain JSON</button>`
+                      ? `<button class="button button-sm copy-json-button" type="button" data-copy-chain-id="${escapeHtml(id)}">Copy Chain JSON</button>`
                       : '<button class="button button-sm copy-json-button" type="button" disabled title="No correlation/request id for this log">Copy Chain JSON</button>'
                   }
                 </div>
               </div>
-              <div class="log-detail-panel is-active" data-detail-id="${id}" data-detail-content="pretty">
+              <div class="log-detail-panel is-active" data-detail-id="${escapeHtml(id)}" data-detail-content="pretty">
                 ${buildPrettyDetailMarkup(entry)}
               </div>
-              <div class="log-detail-panel" data-detail-id="${id}" data-detail-content="raw">
+              <div class="log-detail-panel" data-detail-id="${escapeHtml(id)}" data-detail-content="raw">
                 <pre>${escapeHtml(rawJson)}</pre>
               </div>
             </div>
@@ -3258,7 +3258,7 @@
     for (const chip of chips) {
       const node = document.createElement("span");
       node.className = "query-chip";
-      node.innerHTML = `<span>${chip.label}</span><button type="button" data-chip-action="${chip.action}" aria-label="Clear filter">x</button>`;
+      node.innerHTML = `<span>${escapeHtml(chip.label)}</span><button type="button" data-chip-action="${escapeHtml(chip.action)}" aria-label="Clear filter">x</button>`;
       elements.activeQueryChips.appendChild(node);
     }
     updateScopeClearVisibility();

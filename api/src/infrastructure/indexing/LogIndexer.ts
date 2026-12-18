@@ -1,3 +1,4 @@
+import type { Stats } from "node:fs";
 import { createReadStream } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
@@ -98,6 +99,8 @@ type IncrementalFileState = {
   fileSize: number;
   lineNumber: number;
   mtimeMs: number;
+  dev?: number;
+  ino?: number;
 };
 
 export class LogIndexer {
@@ -110,37 +113,41 @@ export class LogIndexer {
   }
 
   async indexDirectory(logsPath: string): Promise<IndexReport> {
-    const report = createReport("full");
+    return this.db.runInTransaction(async () => {
+      const report = createReport("full");
 
-    const files = await listNdjsonFiles(logsPath);
-    report.filesScanned = files.length;
+      const files = await listNdjsonFiles(logsPath);
+      report.filesScanned = files.length;
 
-    for (const filePath of files) {
-      await this.indexFileFull(logsPath, filePath, report);
-    }
+      for (const filePath of files) {
+        await this.indexFileFull(logsPath, filePath, report);
+      }
 
-    report.finishedAt = new Date().toISOString();
-    return report;
+      report.finishedAt = new Date().toISOString();
+      return report;
+    });
   }
 
   async indexDirectoryIncremental(logsPath: string): Promise<IndexReport> {
-    const report = createReport("incremental");
-    const files = await listNdjsonFiles(logsPath);
-    const knownFiles = new Set<string>();
-    report.filesScanned = files.length;
+    return this.db.runInTransaction(async () => {
+      const report = createReport("incremental");
+      const files = await listNdjsonFiles(logsPath);
+      const knownFiles = new Set<string>();
+      report.filesScanned = files.length;
 
-    for (const filePath of files) {
-      const resolvedFilePath = resolve(filePath);
-      knownFiles.add(resolvedFilePath);
-      await this.indexFileIncremental(logsPath, resolvedFilePath, report);
-    }
+      for (const filePath of files) {
+        const resolvedFilePath = resolve(filePath);
+        knownFiles.add(resolvedFilePath);
+        await this.indexFileIncremental(logsPath, resolvedFilePath, report);
+      }
 
-    for (const trackedFile of this.incrementalState.keys()) {
-      if (!knownFiles.has(trackedFile)) this.incrementalState.delete(trackedFile);
-    }
+      for (const trackedFile of this.incrementalState.keys()) {
+        if (!knownFiles.has(trackedFile)) this.incrementalState.delete(trackedFile);
+      }
 
-    report.finishedAt = new Date().toISOString();
-    return report;
+      report.finishedAt = new Date().toISOString();
+      return report;
+    });
   }
 
   private async indexFileFull(
@@ -172,8 +179,7 @@ export class LogIndexer {
     report: IndexReport,
   ): Promise<void> {
     const sourceFile = relative(resolve(rootPath), resolve(filePath)).split(sep).join("/");
-    // biome-ignore lint/suspicious/noExplicitAny: OK
-    let fileStats: any;
+    let fileStats: Stats;
     try {
       fileStats = await stat(filePath);
     } catch (error) {
@@ -193,13 +199,21 @@ export class LogIndexer {
     const hasValidOffset =
       previousState && Number.isFinite(previousState.byteOffset) && previousState.byteOffset >= 0;
 
-    const rewrittenInPlace = Boolean(
+    const replacedOnDisk = Boolean(
       previousState &&
-        (fileStats.size < previousState.byteOffset ||
-          (Number.isFinite(previousState.mtimeMs) &&
-            fileStats.mtimeMs !== previousState.mtimeMs &&
-            fileStats.size === previousState.byteOffset)),
+        previousState.ino !== undefined &&
+        (fileStats.ino !== previousState.ino || fileStats.dev !== previousState.dev),
     );
+
+    const rewrittenInPlace =
+      replacedOnDisk ||
+      Boolean(
+        previousState &&
+          (fileStats.size < previousState.byteOffset ||
+            (Number.isFinite(previousState.mtimeMs) &&
+              fileStats.mtimeMs !== previousState.mtimeMs &&
+              fileStats.size === previousState.byteOffset)),
+      );
 
     const shouldResume =
       hasValidOffset &&
@@ -243,6 +257,8 @@ export class LogIndexer {
       fileSize: fileStats.size,
       lineNumber,
       mtimeMs: fileStats.mtimeMs,
+      dev: fileStats.dev,
+      ino: fileStats.ino,
     });
   }
 

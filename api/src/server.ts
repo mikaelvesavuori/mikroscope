@@ -5,7 +5,6 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statfsSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -25,6 +24,8 @@ import { LogQueryService } from "./application/services/LogQueryService.js";
 import { json, parseAllowedOrigins } from "./infrastructure/frameworks/http.js";
 import { LogIndexer } from "./infrastructure/indexing/LogIndexer.js";
 import { LogDatabase } from "./infrastructure/persistence/LogDatabase.js";
+import { assertMinimumFreeSpace } from "./shared/disk.js";
+import { parsePositiveNumber } from "./shared/number.js";
 import {
   AlertingManager,
   createAlertPolicy,
@@ -176,16 +177,6 @@ const DEFAULT_MIN_FREE_BYTES = 256 * 1024 * 1024;
 const OPENAPI_JSON_RELATIVE_PATH = join("openapi", "openapi.json");
 const OPENAPI_SPEC_RELATIVE_PATH = join("openapi", "openapi.yaml");
 
-function asNumber(value: number | bigint): number {
-  return typeof value === "bigint" ? Number(value) : value;
-}
-
-function parsePositiveNumber(value: unknown, fallback: number): number {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
-  return parsed;
-}
-
 function ensureWritableDirectory(path: string, label: string): void {
   mkdirSync(path, { recursive: true });
   const probe = join(path, `.mikroscope-write-probe-${process.pid}-${Date.now()}`);
@@ -197,17 +188,6 @@ function ensureWritableDirectory(path: string, label: string): void {
       `Path preflight failed for ${label} (${path}): ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-}
-
-function assertMinimumFreeSpace(path: string, minFreeBytes: number, label: string): number {
-  const stat = statfsSync(path);
-  const freeBytes = asNumber(stat.bavail) * asNumber(stat.bsize);
-  if (freeBytes < minFreeBytes) {
-    throw new Error(
-      `Path preflight failed for ${label} (${path}): insufficient free space (${freeBytes} < ${minFreeBytes})`,
-    );
-  }
-  return freeBytes;
 }
 
 function listNdjsonFiles(rootPath: string): string[] {
@@ -598,13 +578,14 @@ export async function startMikroScopeServer(
 
   server.on("request", (req, res) => {
     handleRequest(req, res, context).catch((error) => {
-      json(
-        req,
-        res,
-        500,
-        { error: error instanceof Error ? error.message : String(error) },
-        context.corsAllowOrigins,
+      process.stderr.write(
+        `[mikroscope] unhandled request error: ${error instanceof Error ? error.stack || error.message : String(error)}\n`,
       );
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
+      json(req, res, 500, { error: "Internal server error" }, context.corsAllowOrigins);
     });
   });
 
@@ -634,7 +615,14 @@ export async function startMikroScopeServer(
     const shutdown = async () => {
       if (shuttingDown) return;
       shuttingDown = true;
-      await close();
+      try {
+        await close();
+      } catch (error) {
+        process.stderr.write(
+          `[mikroscope] error during shutdown: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        process.exit(1);
+      }
       process.exit(0);
     };
     process.on("SIGINT", shutdown);
