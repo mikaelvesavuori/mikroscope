@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
-import { createReadStream } from "node:fs";
+import { closeSync, createReadStream, openSync, readSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
 import readline from "node:readline";
@@ -94,6 +95,30 @@ function createReport(mode: "full" | "incremental"): IndexReport {
   };
 }
 
+const HEAD_FINGERPRINT_BYTES = 4_096;
+
+function hashFilePrefix(filePath: string, byteLength: number): string | undefined {
+  if (byteLength <= 0) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const buffer = Buffer.alloc(byteLength);
+    const bytesRead = readSync(fd, buffer, 0, byteLength, 0);
+    if (bytesRead <= 0) return undefined;
+    return createHash("sha256").update(buffer.subarray(0, bytesRead)).digest("hex");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors for a read-only probe.
+      }
+    }
+  }
+}
+
 type IncrementalFileState = {
   byteOffset: number;
   fileSize: number;
@@ -101,6 +126,7 @@ type IncrementalFileState = {
   mtimeMs: number;
   dev?: number;
   ino?: number;
+  headHash?: string;
 };
 
 export class LogIndexer {
@@ -199,11 +225,25 @@ export class LogIndexer {
     const hasValidOffset =
       previousState && Number.isFinite(previousState.byteOffset) && previousState.byteOffset >= 0;
 
-    const replacedOnDisk = Boolean(
+    const inodeReplaced = Boolean(
       previousState &&
         previousState.ino !== undefined &&
         (fileStats.ino !== previousState.ino || fileStats.dev !== previousState.dev),
     );
+
+    // File replaced at the same path with a matching or reused inode: verify the
+    // already-indexed head still matches, otherwise the offset is stale.
+    const headHashLength = previousState
+      ? Math.min(HEAD_FINGERPRINT_BYTES, previousState.byteOffset)
+      : 0;
+    const headHashChanged = Boolean(
+      previousState?.headHash &&
+        !inodeReplaced &&
+        headHashLength > 0 &&
+        hashFilePrefix(filePath, headHashLength) !== previousState.headHash,
+    );
+
+    const replacedOnDisk = inodeReplaced || headHashChanged;
 
     const rewrittenInPlace =
       replacedOnDisk ||
@@ -252,13 +292,15 @@ export class LogIndexer {
       });
     }
 
+    const finalByteOffset = startOffset + bytesRead;
     this.incrementalState.set(filePath, {
-      byteOffset: startOffset + bytesRead,
+      byteOffset: finalByteOffset,
       fileSize: fileStats.size,
       lineNumber,
       mtimeMs: fileStats.mtimeMs,
       dev: fileStats.dev,
       ino: fileStats.ino,
+      headHash: hashFilePrefix(filePath, Math.min(HEAD_FINGERPRINT_BYTES, finalByteOffset)),
     });
   }
 
