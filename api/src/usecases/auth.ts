@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 
 type BasicAuthPolicyOptions = {
@@ -30,6 +31,17 @@ export function createBasicAuthPolicy(options: BasicAuthPolicyOptions): BasicAut
     password,
     username,
   };
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const aBuffer = Buffer.from(a, "utf8");
+  const bBuffer = Buffer.from(b, "utf8");
+  if (aBuffer.length !== bBuffer.length) {
+    // Compare against self to keep timing roughly constant on length mismatch.
+    timingSafeEqual(aBuffer, aBuffer);
+    return false;
+  }
+  return timingSafeEqual(aBuffer, bBuffer);
 }
 
 export function getAuthorizationToken(req: IncomingMessage): string | undefined {
@@ -74,8 +86,9 @@ export function getAuthenticatedBasicUsername(
 
   const credentials = getBasicAuthCredentials(req);
   if (!credentials) return undefined;
-  if (credentials.username !== policy.username) return undefined;
-  if (credentials.password !== policy.password) return undefined;
+  if (!safeEqual(credentials.username, policy.username)) return undefined;
+  if (policy.password === undefined || !safeEqual(credentials.password, policy.password))
+    return undefined;
 
   return credentials.username;
 }
@@ -89,7 +102,10 @@ export function isApiAuthorized(
   const hasBasicAuth = basicAuth.enabled;
   if (!hasBearerAuth && !hasBasicAuth) return true;
 
-  if (hasBearerAuth && getAuthorizationToken(req) === apiToken) return true;
+  const bearerToken = getAuthorizationToken(req);
+  if (hasBearerAuth && apiToken && bearerToken && safeEqual(bearerToken, apiToken)) {
+    return true;
+  }
   return getAuthenticatedBasicUsername(req, basicAuth) !== undefined;
 }
 

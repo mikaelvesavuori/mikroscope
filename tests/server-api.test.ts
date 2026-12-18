@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
@@ -1199,6 +1200,95 @@ describe("MikroScope API sidecar", () => {
     } finally {
       await running.close();
       await new Promise<void>((resolve) => webhookServer.close(() => resolve()));
+    }
+  });
+
+  it("rejects non-http(s) webhook URLs in alert config updates and webhook tests", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "mikroscope-api-alert-webhook-scheme-"));
+    cleanupPaths.push(tempRoot);
+
+    const logsDir = join(tempRoot, "logs");
+    await mkdir(logsDir, { recursive: true });
+
+    const running = await startMikroScopeServer({
+      apiToken: "secret-token",
+      attachSignalHandlers: false,
+      dbPath: join(tempRoot, "mikroscope.db"),
+      host: "127.0.0.1",
+      logsPath: logsDir,
+      minFreeBytes: 1,
+      port: 0,
+      protocol: "http",
+    });
+
+    try {
+      const configResponse = await requestJson(new URL("/api/alerts/config", running.url), {
+        body: { webhookUrl: "file:///etc/passwd" },
+        headers: { authorization: "Bearer secret-token" },
+        method: "PUT",
+      });
+      expect(configResponse.statusCode).toBe(400);
+
+      const testWebhookResponse = await requestJson(
+        new URL("/api/alerts/test-webhook", running.url),
+        {
+          body: { webhookUrl: "ftp://example.com/hook" },
+          headers: { authorization: "Bearer secret-token" },
+          method: "POST",
+        },
+      );
+      expect(testWebhookResponse.statusCode).toBe(400);
+      const testWebhookBody = testWebhookResponse.body as { error: string };
+      expect(testWebhookBody.error).toContain("http");
+    } finally {
+      await running.close();
+    }
+  });
+
+  it("keeps basic-auth ingest producer files inside the logs directory", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "mikroscope-api-ingest-traversal-"));
+    cleanupPaths.push(tempRoot);
+
+    const logsDir = join(tempRoot, "logs");
+    await mkdir(logsDir, { recursive: true });
+
+    const running = await startMikroScopeServer({
+      attachSignalHandlers: false,
+      authPassword: "secret-password",
+      authUsername: "../../escaped",
+      dbPath: join(tempRoot, "mikroscope.db"),
+      host: "127.0.0.1",
+      logsPath: logsDir,
+      minFreeBytes: 1,
+      port: 0,
+      protocol: "http",
+    });
+
+    try {
+      const ingest = await requestJson(new URL("/api/ingest", running.url), {
+        body: [
+          {
+            event: "traversal.probe",
+            level: "INFO",
+            message: "probe",
+            timestamp: "2026-02-18T15:00:00.000Z",
+          },
+        ],
+        headers: { authorization: asBasicAuth("../../escaped", "secret-password") },
+        method: "POST",
+      });
+      expect(ingest.statusCode).toBe(200);
+
+      expect(existsSync(join(tempRoot, "escaped"))).toBe(false);
+      expect(existsSync(join(logsDir, "..", "outside-should-not-exist"))).toBe(false);
+
+      const ingestDir = join(logsDir, "ingest");
+      const producers = await readdir(ingestDir);
+      expect(producers.length).toBe(1);
+      expect(producers[0]).not.toContain("..");
+      expect(producers[0]).not.toContain("/");
+    } finally {
+      await running.close();
     }
   });
 

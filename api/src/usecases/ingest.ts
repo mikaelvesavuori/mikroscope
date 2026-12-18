@@ -3,8 +3,8 @@ import { appendFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import type { LogIndexer } from "../infrastructure/indexing/LogIndexer.js";
-
 import type { IndexReport } from "../interfaces/index.js";
+import { parsePositiveNumber } from "../shared/number.js";
 
 type IngestOptions = {
   disableAutoIngest?: boolean;
@@ -81,12 +81,6 @@ const DEFAULT_INGEST_INTERVAL_MS = 2_000;
 const DEFAULT_INGEST_MAX_BODY_BYTES = 1_048_576;
 const DEFAULT_INGEST_QUEUE_FLUSH_MS = 25;
 const PRODUCER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
-function parsePositiveNumber(value: unknown, fallback: number): number {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
-  return parsed;
-}
 
 function parseBoolean(value: unknown, fallback: boolean): boolean {
   if (typeof value === "boolean") return value;
@@ -277,6 +271,20 @@ export function normalizeIngestRecord(
   return record;
 }
 
+export function isValidProducerId(producerId: string): boolean {
+  return PRODUCER_ID_PATTERN.test(producerId);
+}
+
+function safeProducerDirectoryName(producerId: string): string {
+  if (isValidProducerId(producerId)) return producerId;
+  return (
+    Buffer.from(producerId, "utf8")
+      .toString("base64url")
+      .replace(/[^A-Za-z0-9_-]/g, "_")
+      .slice(0, 128) || "unknown"
+  );
+}
+
 async function writeIngestBatch(
   logsPath: string,
   producerId: string,
@@ -285,7 +293,7 @@ async function writeIngestBatch(
   if (records.length === 0) return;
   const resolvedLogsPath = resolve(logsPath);
   const dayLabel = new Date().toISOString().slice(0, 10);
-  const producerDirectory = join(resolvedLogsPath, "ingest", producerId);
+  const producerDirectory = join(resolvedLogsPath, "ingest", safeProducerDirectoryName(producerId));
   mkdirSync(producerDirectory, { recursive: true });
   const targetFile = join(producerDirectory, `${dayLabel}.ndjson`);
   const lines = records.map((record) => JSON.stringify(record)).join("\n");

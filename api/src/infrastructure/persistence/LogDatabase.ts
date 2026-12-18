@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 import type {
   IndexedLogEntry,
@@ -73,6 +73,12 @@ type FilterSql = {
 
 export class LogDatabase {
   private readonly db: DatabaseSync;
+  private transactionDepth = 0;
+  private cachedStatements?: {
+    insertEntry: StatementSync;
+    selectEntryIdBySourceLine: StatementSync;
+    upsertField: StatementSync;
+  };
 
   constructor(readonly dbPath: string) {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -85,6 +91,81 @@ export class LogDatabase {
 
   close(): void {
     this.db.close();
+  }
+
+  private statements() {
+    if (!this.cachedStatements) {
+      this.cachedStatements = {
+        insertEntry: this.db.prepare(`
+          INSERT OR IGNORE INTO log_entries
+          (timestamp, level, event, message, is_audit, data_json, source_file, line_number)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `),
+        selectEntryIdBySourceLine: this.db.prepare(
+          "SELECT id FROM log_entries WHERE source_file = ? AND line_number = ?",
+        ),
+        upsertField: this.db.prepare(
+          "INSERT OR IGNORE INTO log_fields(entry_id, key, value_text) VALUES (?, ?, ?)",
+        ),
+      };
+    }
+    return this.cachedStatements;
+  }
+
+  async runInTransaction<T>(fn: () => Promise<T> | T): Promise<T> {
+    if (this.transactionDepth > 0) {
+      this.transactionDepth++;
+      try {
+        return await fn();
+      } finally {
+        this.transactionDepth--;
+      }
+    }
+
+    this.db.exec("BEGIN IMMEDIATE TRANSACTION");
+    this.transactionDepth = 1;
+    try {
+      const result = await fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Preserve the original error if the rollback itself fails.
+      }
+      throw error;
+    } finally {
+      this.transactionDepth = 0;
+    }
+  }
+
+  private transactionSync<T>(fn: () => T): T {
+    if (this.transactionDepth > 0) {
+      this.transactionDepth++;
+      try {
+        return fn();
+      } finally {
+        this.transactionDepth--;
+      }
+    }
+
+    this.db.exec("BEGIN IMMEDIATE TRANSACTION");
+    this.transactionDepth = 1;
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Preserve the original error if the rollback itself fails.
+      }
+      throw error;
+    } finally {
+      this.transactionDepth = 0;
+    }
   }
 
   getStats(): DatabaseStats {
@@ -117,8 +198,7 @@ export class LogDatabase {
   }
 
   pruneByRetention(input: { normalCutoffIso: string; auditCutoffIso: string }): PruneResult {
-    this.db.exec("BEGIN IMMEDIATE TRANSACTION");
-    try {
+    return this.transactionSync(() => {
       const deletedFieldsResult = this.db
         .prepare(
           `
@@ -140,8 +220,6 @@ export class LogDatabase {
         .prepare("DELETE FROM log_entries WHERE is_audit = 1 AND timestamp < ?")
         .run(input.auditCutoffIso);
 
-      this.db.exec("COMMIT");
-
       const normalEntriesDeleted = Number(deletedNormalEntriesResult.changes || 0);
       const auditEntriesDeleted = Number(deletedAuditEntriesResult.changes || 0);
 
@@ -153,25 +231,19 @@ export class LogDatabase {
         entriesDeleted: normalEntriesDeleted + auditEntriesDeleted,
         fieldsDeleted: Number(deletedFieldsResult.changes || 0),
       };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   vacuum(): void {
+    // VACUUM cannot run inside a transaction. Skipping is safe: the next
+    // maintenance cycle will reclaim space once the outer transaction commits.
+    if (this.transactionDepth > 0) return;
     this.db.exec("VACUUM");
     this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   }
 
   upsertEntry(input: UpsertEntryInput): UpsertEntryResult {
-    const statement = this.db.prepare(`
-      INSERT OR IGNORE INTO log_entries
-      (timestamp, level, event, message, is_audit, data_json, source_file, line_number)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const result = statement.run(
+    const result = this.statements().insertEntry.run(
       input.timestamp,
       input.level,
       input.event,
@@ -189,9 +261,10 @@ export class LogDatabase {
       };
     }
 
-    const existing = this.db
-      .prepare("SELECT id FROM log_entries WHERE source_file = ? AND line_number = ?")
-      .get(input.sourceFile, input.lineNumber) as { id: number } | undefined;
+    const existing = this.statements().selectEntryIdBySourceLine.get(
+      input.sourceFile,
+      input.lineNumber,
+    ) as { id: number } | undefined;
 
     if (!existing) {
       throw new Error("Could not read existing log entry after insert ignore.");
@@ -204,30 +277,22 @@ export class LogDatabase {
   }
 
   upsertField(entryId: number, key: string, value: string): void {
-    this.db
-      .prepare("INSERT OR IGNORE INTO log_fields(entry_id, key, value_text) VALUES (?, ?, ?)")
-      .run(entryId, key, value);
+    this.statements().upsertField.run(entryId, key, value);
   }
 
   reset(): ResetResult {
-    this.db.exec("BEGIN IMMEDIATE TRANSACTION");
-    try {
+    return this.transactionSync(() => {
       const deletedFieldsResult = this.db.prepare("DELETE FROM log_fields").run();
       const deletedEntriesResult = this.db.prepare("DELETE FROM log_entries").run();
-      this.db.exec("COMMIT");
       return {
         entriesDeleted: Number(deletedEntriesResult.changes || 0),
         fieldsDeleted: Number(deletedFieldsResult.changes || 0),
       };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   deleteEntriesForSourceFile(sourceFile: string): DeleteBySourceFileResult {
-    this.db.exec("BEGIN IMMEDIATE TRANSACTION");
-    try {
+    return this.transactionSync(() => {
       const deletedFieldsResult = this.db
         .prepare(
           `
@@ -243,17 +308,12 @@ export class LogDatabase {
         .prepare("DELETE FROM log_entries WHERE source_file = ?")
         .run(sourceFile);
 
-      this.db.exec("COMMIT");
-
       return {
         sourceFile,
         entriesDeleted: Number(deletedEntriesResult.changes || 0),
         fieldsDeleted: Number(deletedFieldsResult.changes || 0),
       };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   queryPage(

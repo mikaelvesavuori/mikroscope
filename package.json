@@ -1,12 +1,12 @@
 {
   "name": "mikroscope",
   "description": "Lightweight log sidecar for NDJSON ingestion, query, and alerting",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "author": "Mikael Vesavuori",
   "license": "MIT",
   "engines": {
-    "node": ">=25.0.0"
+    "node": ">=26.0.0"
   },
   "keywords": [
     "nodejs",
@@ -84,16 +84,16 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2",
-    "@types/node": "25",
+    "@types/node": "26",
     "@vitest/coverage-v8": "4",
     "concurrently": "latest",
-    "esbuild": "latest",
-    "happy-dom": "20",
+    "esbuild": "^0.28.2",
+    "happy-dom": "^21.0.4",
     "html-minifier-terser": "7",
+    "http-server": "14",
     "husky": "9.1.7",
     "lightningcss": "1",
     "tsx": "4",
-    "http-server": "14",
     "typescript": "6",
     "vitest": "4"
   },
